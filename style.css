@@ -1,0 +1,107 @@
+/* style.css - Premium glassmorphism design */
+
+/* Reset & base */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  font-family: 'Inter', sans-serif;
+  background: linear-gradient(135deg, #1e1e2f, #2b2b3d);
+  color: #e0e0e0;
+  min-height: 100vh;
+}
+
+body {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 2rem 1rem;
+}
+
+.container {
+  width: 100%;
+  max-width: 720px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+  padding: 2rem;
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+}
+
+.title {
+  text-align: center;
+  font-size: 2rem;
+  font-weight: 600;
+  margin-bottom: 1.5rem;
+  color: #f0f0ff;
+}
+
+.drop-zone {
+  border: 2px dashed rgba(255,255,255,0.3);
+  border-radius: 12px;
+  padding: 2rem;
+  text-align: center;
+  cursor: pointer;
+  transition: background 0.3s, border-color 0.3s;
+}
+
+.drop-zone:hover {
+  background: rgba(255,255,255,0.1);
+  border-color: rgba(255,255,255,0.5);
+}
+
+.drop-zone p {
+  margin: 0;
+  font-size: 1.1rem;
+  color: #c8c8e0;
+}
+
+.exif-output {
+  margin-top: 2rem;
+  background: rgba(0,0,0,0.25);
+  border-radius: 12px;
+  padding: 1rem;
+  overflow-x: auto;
+}
+
+.exif-output h2 {
+  font-size: 1.4rem;
+  margin-bottom: 0.5rem;
+  color: #e0e8ff;
+}
+
+#exifPre {
+  font-family: "SF Mono", "Menlo", monospace;
+  font-size: 0.9rem;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* Responsive */
+@media (max-width: 480px) {
+  .container {
+    padding: 1.5rem;
+  }
+  .title {
+    font-size: 1.6rem;
+  }
+}
+.metadata {
+  margin-top: 2rem;
+  background: rgba(0,0,0,0.25);
+  border-radius: 12px;
+  padding: 1rem;
+  overflow-x: auto;
+}
+
+.metadata.hidden {
+  display: none;
+}
+
+.dragover {
+  background: rgba(255,255,255,0.2) !important;
+  border-color: rgba(255,255,255,0.7) !important;
+}

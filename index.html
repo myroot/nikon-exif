@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EXIF Picture Control Viewer</title>
+  <meta name="description" content="Drag‑and‑drop a JPEG image to view its EXIF metadata, including Nikon Picture Control data." />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/exifr/dist/full.umd.js"></script>
+</head>
+<body>
+  <main class="container">
+    <h1>EXIF &amp; Nikon Picture Control Viewer</h1>
+    <section class="upload-section">
+      <div id="drop-zone" class="drop-zone">
+        <p>🖼️ Drag &amp; drop a JPEG image here, or click to select.</p>
+        <input type="file" id="file-input" accept="image/jpeg" hidden />
+      </div>
+    </section>
+    <section id="metadata" class="metadata hidden">
+      <h2>Metadata</h2>
+      <table id="metadata-table"></table>
+    </section>
+    <section id="picture-control" class="metadata hidden">
+      <h2>Nikon Picture Control</h2>
+      <pre id="picture-control-data"></pre>
+    </section>
+  </main>
+  <script>
+  // Grab UI elements
+  const dropZone = document.getElementById('drop-zone');
+  const fileInput = document.getElementById('file-input');
+  const metadataSection = document.getElementById('metadata');
+  const metadataTable = document.getElementById('metadata-table');
+  const pcSection = document.getElementById('picture-control');
+  const pcPre = document.getElementById('picture-control-data');
+
+  // Helper: add a row to the metadata table
+  function addRow(key, value) {
+    const tr = document.createElement('tr');
+    const tdKey = document.createElement('td');
+    tdKey.textContent = key;
+    const tdVal = document.createElement('td');
+    tdVal.textContent = typeof value === 'object' ? JSON.stringify(value) : String(value);
+    tr.appendChild(tdKey);
+    tr.appendChild(tdVal);
+    metadataTable.appendChild(tr);
+  }
+
+  // ──────────────────────────────────────────────────────────────
+  //  Nikon MakerNote IFD Parser
+  //  exifr only returns the raw MakerNote binary blob.
+  //  We must parse the Nikon-specific IFD inside it ourselves.
+  // ──────────────────────────────────────────────────────────────
+
+  /**
+   * Parse a Nikon Type-3 MakerNote binary blob.
+   * Returns a Map<tagId, Uint8Array|value> of decoded IFD entries.
+   *
+   * Nikon Type-3 MakerNote layout:
+   *   bytes 0..5:  "Nikon\0"
+   *   bytes 6..7:  version (02 10 or 02 00)
+   *   bytes 8..9:  reserved (00 00)
+   *   bytes 10..11: byte-order mark (II=little-endian or MM=big-endian)
+   *   bytes 12..13: magic 0x002A
+   *   bytes 14..17: offset to first IFD (relative to byte 10)
+   */
+  function parseNikonMakerNote(makerNoteData) {
+    let buf;
+    if (makerNoteData instanceof Uint8Array) {
+      buf = makerNoteData;
+    } else if (makerNoteData instanceof ArrayBuffer) {
+      buf = new Uint8Array(makerNoteData);
+    } else if (ArrayBuffer.isView(makerNoteData)) {
+      buf = new Uint8Array(makerNoteData.buffer, makerNoteData.byteOffset, makerNoteData.byteLength);
+    } else {
+      return null;
+    }
+
+    if (buf.length < 18) return null;
+
+    // Check for "Nikon\0" header
+    const header = String.fromCharCode(buf[0], buf[1], buf[2], buf[3], buf[4]);
+    if (header !== 'Nikon') {
+      console.log('MakerNote does not start with Nikon header:', header);
+      return null;
+    }
+
+    // Byte-order at offset 10
+    const tiffHeaderOffset = 10;
+    const bo0 = buf[tiffHeaderOffset];
+    const bo1 = buf[tiffHeaderOffset + 1];
+    const le = (bo0 === 0x49 && bo1 === 0x49); // 'II' = little-endian
+
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+
+    function getU16(offset) { return dv.getUint16(offset, le); }
+    function getU32(offset) { return dv.getUint32(offset, le); }
+
+    // Verify TIFF magic
+    const magic = getU16(tiffHeaderOffset + 2);
+    if (magic !== 0x002A) {
+      console.log('Invalid Nikon MakerNote TIFF magic:', magic.toString(16));
+      return null;
+    }
+
+    // IFD offset is relative to tiffHeaderOffset
+    const ifdRelOffset = getU32(tiffHeaderOffset + 4);
+    const ifdAbsOffset = tiffHeaderOffset + ifdRelOffset;
+
+    if (ifdAbsOffset + 2 > buf.length) return null;
+
+    const numEntries = getU16(ifdAbsOffset);
+    const tags = new Map();
+
+    // TIFF type sizes
+    const typeSizes = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8 };
+
+    for (let i = 0; i < numEntries; i++) {
+      const entryOffset = ifdAbsOffset + 2 + i * 12;
+      if (entryOffset + 12 > buf.length) break;
+
+      const tagId = getU16(entryOffset);
+      const type = getU16(entryOffset + 2);
+      const count = getU32(entryOffset + 4);
+      const typeSize = typeSizes[type] || 1;
+      const totalBytes = typeSize * count;
+
+      let dataOffset;
+      if (totalBytes <= 4) {
+        dataOffset = entryOffset + 8;
+      } else {
+        // Value offset is relative to tiffHeaderOffset
+        dataOffset = tiffHeaderOffset + getU32(entryOffset + 8);
+      }
+
+      if (dataOffset + totalBytes > buf.length) continue;
+
+      // Store raw data as Uint8Array slice
+      tags.set(tagId, buf.slice(dataOffset, dataOffset + totalBytes));
+    }
+
+    return tags;
+  }
+
+  // ──────────────────────────────────────────────────────────────
+  //  Nikon Picture Control binary parser
+  //  Based on ExifTool tag definitions for PictureControl (0100),
+  //  PictureControl2 (0200), and PictureControl3 (0300+)
+  // ──────────────────────────────────────────────────────────────
+
+  const FILTER_EFFECT_MAP = {
+    0x80: 'Off', 0x81: 'Yellow', 0x82: 'Orange',
+    0x83: 'Red', 0x84: 'Green', 0xff: 'n/a',
+  };
+
+  const TONING_EFFECT_MAP = {
+    0x80: 'B&W', 0x81: 'Sepia', 0x82: 'Cyanotype',
+    0x83: 'Red', 0x84: 'Yellow', 0x85: 'Green',
+    0x86: 'Blue-green', 0x87: 'Blue', 0x88: 'Purple-blue',
+    0x89: 'Red-purple', 0xff: 'n/a',
+  };
+
+  const PC_ADJUST_MAP = {
+    0: 'Default Settings', 1: 'Quick Adjust', 2: 'Full Control',
+  };
+
+  /** Read a null-terminated (or fixed-length) ASCII string from a Uint8Array */
+  function readString(buf, offset, length) {
+    let s = '';
+    for (let i = 0; i < length && (offset + i) < buf.length; i++) {
+      const c = buf[offset + i];
+      if (c === 0) break;
+      s += String.fromCharCode(c);
+    }
+    return s.trim();
+  }
+
+  /** Interpret an int8u adjustment value: 0x80 = 0 centre, signed offset */
+  function adjustmentValue(raw) {
+    if (raw === 0xff) return 'Auto';
+    if (raw === 0xfe) return 'n/a';
+    const signed = raw - 0x80;
+    return signed >= 0 ? `+${signed}` : `${signed}`;
+  }
+
+  /**
+   * Parse a Nikon PictureControlData binary buffer.
+   * Returns a plain object with human-readable fields, or null if unparseable.
+   */
+  function parseNikonPictureControl(buf) {
+    if (!buf || buf.length < 20) return null;
+
+    let bytes;
+    if (buf instanceof Uint8Array) {
+      bytes = buf;
+    } else if (ArrayBuffer.isView(buf)) {
+      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } else if (buf instanceof ArrayBuffer) {
+      bytes = new Uint8Array(buf);
+    } else if (Array.isArray(buf)) {
+      bytes = new Uint8Array(buf);
+    } else {
+      return null;
+    }
+
+    // Read version string at offset 0, length 4 (e.g. "0100", "0200", "0300")
+    const version = readString(bytes, 0, 4);
+    const result = { PictureControlVersion: version };
+
+    if (version.startsWith('01')) {
+      // ── PictureControl v1 (0100) ──
+      if (bytes.length < 58) return result;
+      result.PictureControlName = readString(bytes, 4, 20);
+      result.PictureControlBase = readString(bytes, 24, 20);
+      result.PictureControlAdjust = PC_ADJUST_MAP[bytes[48]] ?? bytes[48];
+      result.PictureControlQuickAdjust = adjustmentValue(bytes[49]);
+      result.Sharpness = adjustmentValue(bytes[50]);
+      result.Contrast = adjustmentValue(bytes[51]);
+      result.Brightness = adjustmentValue(bytes[52]);
+      result.Saturation = adjustmentValue(bytes[53]);
+      result.HueAdjustment = adjustmentValue(bytes[54]);
+      result.FilterEffect = FILTER_EFFECT_MAP[bytes[55]] ?? `0x${bytes[55].toString(16)}`;
+      result.ToningEffect = TONING_EFFECT_MAP[bytes[56]] ?? `0x${bytes[56].toString(16)}`;
+      result.ToningSaturation = adjustmentValue(bytes[57]);
+    } else if (version.startsWith('02')) {
+      // ── PictureControl2 v2 (0200) ──
+      if (bytes.length < 66) return result;
+      result.PictureControlName = readString(bytes, 4, 20);
+      result.PictureControlBase = readString(bytes, 24, 20);
+      result.PictureControlAdjust = PC_ADJUST_MAP[bytes[48]] ?? bytes[48];
+      result.PictureControlQuickAdjust = adjustmentValue(bytes[49]);
+      result.Sharpness = adjustmentValue(bytes[51]);
+      result.Clarity = adjustmentValue(bytes[53]);
+      result.Contrast = adjustmentValue(bytes[55]);
+      result.Brightness = adjustmentValue(bytes[57]);
+      result.Saturation = adjustmentValue(bytes[59]);
+      result.Hue = adjustmentValue(bytes[61]);
+      result.FilterEffect = FILTER_EFFECT_MAP[bytes[63]] ?? `0x${bytes[63].toString(16)}`;
+      result.ToningEffect = TONING_EFFECT_MAP[bytes[64]] ?? `0x${bytes[64].toString(16)}`;
+      result.ToningSaturation = adjustmentValue(bytes[65]);
+    } else if (version.startsWith('03')) {
+      // ── PictureControl3 v3 (0300) ── (Z series cameras)
+      if (bytes.length < 74) return result;
+      result.PictureControlName = readString(bytes, 8, 20);
+      result.PictureControlBase = readString(bytes, 28, 20);
+      result.PictureControlAdjust = PC_ADJUST_MAP[bytes[54]] ?? bytes[54];
+      result.PictureControlQuickAdjust = adjustmentValue(bytes[55]);
+      result.Sharpness = adjustmentValue(bytes[57]);
+      result.MidRangeSharpness = adjustmentValue(bytes[59]);
+      result.Clarity = adjustmentValue(bytes[61]);
+      result.Contrast = adjustmentValue(bytes[63]);
+      result.Brightness = adjustmentValue(bytes[65]);
+      result.Saturation = adjustmentValue(bytes[67]);
+      result.Hue = adjustmentValue(bytes[69]);
+      result.FilterEffect = FILTER_EFFECT_MAP[bytes[71]] ?? `0x${bytes[71].toString(16)}`;
+      result.ToningEffect = TONING_EFFECT_MAP[bytes[72]] ?? `0x${bytes[72].toString(16)}`;
+      result.ToningSaturation = adjustmentValue(bytes[73]);
+    } else {
+      result.PictureControlName = readString(bytes, 4, 20) || '(unknown)';
+      result.PictureControlBase = readString(bytes, 24, 20) || '(unknown)';
+      result._note = `Unsupported PictureControl version: ${version}`;
+    }
+
+    return result;
+  }
+
+  // Reset UI before processing a new file
+  function resetUI() {
+    metadataTable.innerHTML = '';
+    pcPre.textContent = '';
+    metadataSection.classList.add('hidden');
+    pcSection.classList.add('hidden');
+    const oldRawHeader = document.getElementById('raw-exif-header');
+    const oldRawPre = document.getElementById('raw-exif');
+    if (oldRawHeader) oldRawHeader.remove();
+    if (oldRawPre) oldRawPre.remove();
+  }
+
+  async function handleFile(file) {
+    resetUI();
+    try {
+      // Parse standard EXIF + makerNote (raw binary blob)
+      const exif = await exifr.parse(file, {
+        ifd0: true,
+        exif: true,
+        gps: true,
+        iptc: true,
+        xmp: true,
+        makerNote: true,
+        userComment: true,
+        translateValues: true,
+        translateKeys: true,
+        reviveValues: true,
+        mergeOutput: true,
+        silentErrors: true,
+      });
+
+      if (!exif) {
+        alert('이미지에서 EXIF 데이터를 찾을 수 없습니다.');
+        return;
+      }
+
+      console.log('exifr output keys:', Object.keys(exif));
+      console.log('makerNote present:', !!exif.makerNote);
+      if (exif.makerNote) {
+        console.log('makerNote type:', typeof exif.makerNote, 
+                     exif.makerNote instanceof Uint8Array ? 'Uint8Array' : '',
+                     'length:', exif.makerNote.length || exif.makerNote.byteLength);
+      }
+
+      // ── Populate generic EXIF table ──
+      metadataSection.classList.remove('hidden');
+      const skipKeys = new Set(['makerNote', 'MakerNote', 'userComment', 'undefined']);
+      for (const [key, value] of Object.entries(exif)) {
+        if (skipKeys.has(key)) continue;
+        if (value instanceof Uint8Array || value instanceof ArrayBuffer) continue;
+        if (typeof value === 'object' && value !== null && !(value instanceof Date)) continue;
+        addRow(key, value);
+      }
+
+      // ── Raw EXIF toggle (for debugging) ──
+      const rawHeader = document.createElement('h2');
+      rawHeader.id = 'raw-exif-header';
+      rawHeader.textContent = '🔍 Raw EXIF JSON (click to toggle)';
+      rawHeader.style.cursor = 'pointer';
+      rawHeader.style.marginTop = '1rem';
+      rawHeader.style.fontSize = '0.9rem';
+      rawHeader.style.opacity = '0.7';
+
+      const rawPre = document.createElement('pre');
+      rawPre.id = 'raw-exif';
+      rawPre.style.display = 'none';
+      rawPre.style.fontSize = '0.75rem';
+      rawPre.style.maxHeight = '400px';
+      rawPre.style.overflow = 'auto';
+      rawPre.style.marginTop = '0.5rem';
+
+      const serializable = {};
+      for (const [k, v] of Object.entries(exif)) {
+        if (v instanceof Uint8Array) {
+          serializable[k] = `<Uint8Array[${v.length}]>`;
+        } else if (v instanceof ArrayBuffer) {
+          serializable[k] = `<ArrayBuffer[${v.byteLength}]>`;
+        } else {
+          serializable[k] = v;
+        }
+      }
+      rawPre.textContent = JSON.stringify(serializable, null, 2);
+
+      rawHeader.addEventListener('click', () => {
+        rawPre.style.display = rawPre.style.display === 'none' ? 'block' : 'none';
+      });
+
+      metadataSection.appendChild(rawHeader);
+      metadataSection.appendChild(rawPre);
+
+      // ── Nikon Picture Control ──
+      pcSection.classList.remove('hidden');
+
+      // exifr returns MakerNote as raw binary at exif.makerNote
+      // We need to parse the Nikon-specific IFD inside it
+      // and find tag 0x0023 (PictureControlData = 35 decimal)
+      const PICTURE_CONTROL_TAG = 0x0023; // 35
+
+      let pictureControlData = null;
+      let debugInfo = '';
+
+      if (exif.makerNote) {
+        const makerNoteTags = parseNikonMakerNote(exif.makerNote);
+        if (makerNoteTags) {
+          debugInfo += `Nikon MakerNote parsed: ${makerNoteTags.size} tags found\n`;
+          debugInfo += `Tag IDs: ${Array.from(makerNoteTags.keys()).map(t => '0x' + t.toString(16).padStart(4, '0')).join(', ')}\n`;
+
+          if (makerNoteTags.has(PICTURE_CONTROL_TAG)) {
+            pictureControlData = makerNoteTags.get(PICTURE_CONTROL_TAG);
+            debugInfo += `PictureControlData (0x0023) found, length: ${pictureControlData.length} bytes\n`;
+          } else {
+            debugInfo += 'Tag 0x0023 (PictureControlData) not found in MakerNote IFD.\n';
+          }
+        } else {
+          debugInfo += 'Could not parse Nikon MakerNote IFD structure.\n';
+          debugInfo += `MakerNote header bytes: ${Array.from(exif.makerNote.slice(0, 20)).map(b => b.toString(16).padStart(2, '0')).join(' ')}\n`;
+        }
+      } else {
+        debugInfo += 'No makerNote found in exifr output.\n';
+      }
+
+      console.log(debugInfo);
+
+      if (pictureControlData) {
+        const parsed = parseNikonPictureControl(pictureControlData);
+        if (parsed) {
+          const lines = [];
+          for (const [k, v] of Object.entries(parsed)) {
+            lines.push(`${k.padEnd(28)} : ${v}`);
+          }
+          pcPre.textContent = lines.join('\n');
+        } else {
+          pcPre.textContent =
+            'PictureControlData found but could not be decoded.\n' +
+            `Length: ${pictureControlData.length} bytes\n` +
+            `Raw (hex): ${Array.from(pictureControlData.slice(0, 80)).map(b => b.toString(16).padStart(2, '0')).join(' ')}`;
+        }
+      } else {
+        const make = (exif.Make || '').toLowerCase();
+        if (make.includes('nikon')) {
+          pcPre.textContent =
+            'Nikon 카메라 이미지이지만 PictureControlData를 찾을 수 없습니다.\n\n' +
+            'Debug info:\n' + debugInfo + '\n' +
+            '가능한 원인:\n' +
+            '  • 이미지가 MakerNote를 제거하는 소프트웨어로 저장/편집됨\n' +
+            '  • 카메라 모델이 Picture Control을 지원하지 않음\n' +
+            '  • 이미지 포맷 문제 (JPEG/NEF만 지원)';
+        } else {
+          pcPre.textContent =
+            `카메라: ${exif.Make || 'Unknown'}\n` +
+            'Picture Control은 Nikon 전용 기능입니다.\n' +
+            '이 이미지에는 Nikon Picture Control 데이터가 없습니다.';
+        }
+      }
+    } catch (e) {
+      alert('EXIF 데이터 읽기 실패: ' + e.message);
+      console.error('EXIF parsing error:', e);
+    }
+  }
+
+  // Drag‑and‑drop UI handlers
+  dropZone.addEventListener('click', () => fileInput.click());
+  dropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dropZone.classList.add('dragover');
+  });
+  dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+  dropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dropZone.classList.remove('dragover');
+    const files = e.dataTransfer.files;
+    if (files.length) handleFile(files[0]);
+  });
+  fileInput.addEventListener('change', (e) => {
+    if (e.target.files.length) handleFile(e.target.files[0]);
+  });
+</script>
+</body>
+</html>
